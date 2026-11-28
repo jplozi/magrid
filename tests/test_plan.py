@@ -137,6 +137,37 @@ class Reservations(unittest.TestCase):
         self.assertEqual([it.request.types for it in pl.items], [["deploy"], ["deploy", "exotic"]])
 
 
+class Refusals(unittest.TestCase):
+    """A request that cannot be met says why at the times asked, and when the nodes can be had."""
+
+    def setUp(self):
+        # 2026-11-28, paradoxe on a Saturday morning: every node held for the weekend until Monday morning. Twenty
+        # nodes asked "from now until 18:55" were answered by "no window ... within the rules", without a reason
+        self.now = T(SAT, 9, 26)
+        self.weekend = resv("aseverin", T(FRI, 19), T(MON2, 8), now=self.now)
+
+    def held(self, nodes):
+        return platform(self.now, dahu={"busy": {i: [self.weekend] for i in nodes}})
+
+    def test_nothing_free_at_the_times_asked(self):
+        pl = book(self.held(range(1, 7)), "dahu:4", When(slot="now", until=T(SAT, 18, 55)))
+        self.assertFalse(pl.items)
+        self.assertEqual(pl.problems, ["dahu: no node is free from now until 18:55 (the first one frees up Mon 08:02). "
+                                       "4 nodes can be had Mon 08:02 to 08:55 (53min) · Mon 09:00 to 12:00 (3h)"])  # fmt: skip
+
+    def test_too_few_free_at_the_times_asked(self):
+        pl = book(self.held(range(1, 5)), "dahu:4", When(slot="now", until=T(SAT, 18, 55)))
+        self.assertEqual(pl.problems, ["dahu: only 2 nodes free from now until 18:55, 4 asked. "
+                                       "4 nodes can be had Mon 08:02 to 08:55 (53min) · Mon 09:00 to 12:00 (3h)"])  # fmt: skip
+        # more than the cluster has: nothing to point to
+        pl = book(self.held(range(1, 7)), "dahu:7", When(start=T(MON2, 9), duration=2 * H))
+        self.assertEqual(pl.problems, ["dahu: only 6 nodes free from Mon 09:00 until 11:00, 7 asked"])
+
+    def test_a_slot_without_times_keeps_its_wording(self):
+        pl = book(self.held(range(1, 7)), "dahu:7", When(slot="now"))
+        self.assertEqual(pl.problems, ["dahu: only 6 nodes free in that slot, 7 asked"])
+
+
 class Queued(unittest.TestCase):
     def test_abaca(self):
         pl = book(platform(T(MON, 13, 10)), "grdix:2")

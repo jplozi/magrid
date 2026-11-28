@@ -142,17 +142,61 @@ def _custom_slot(start: int) -> Slot:
     return Slot("custom", "custom", cal.period_at(start), start)
 
 
-def _why_no_window(offer: Offer, k: int, now: int) -> str:
+def _why_no_window(offer: Offer, k: int, now: int, when: Optional[When] = None) -> str:
+    """Why nothing can be had. When times were asked for (--from, --until,
+    --for), the nodes counted are those free over those times, not those with
+    a free stretch somewhere in the period: on 2026-11-28 a request for 20
+    paradoxe nodes "from now until 18:55", with every node held for the weekend,
+    was answered by "no window within the rules" because 54 of them were free
+    for the last two hours before Monday 09:00."""
     c = offer.cluster
-    free = len({w.node.name for w in offer.windows if w.start})
     if not c.usable_nodes:
         return f"{c.name}: no usable node (all dead or suspected)"
+    timed = when is not None and (when.start is not None or when.until is not None or bool(when.duration))
+    if timed:
+        a = max(when.start if when.start is not None else offer.slot.start, now)
+        b = when.until if when.until is not None else (a + when.duration if when.duration else None)
+        free = len({w.node.name for w in offer.windows if w.start and w.start <= a + 120 and (b is None or w.until >= b - 60)})
+        if b is not None:
+            where = f"from {_span(a, b, now, 'until')}"
+        else:
+            where = "now" if a <= now + 120 else f"at {fmt_when(a, now)}"
+    else:
+        free = len({w.node.name for w in offer.windows if w.start})
+        where = "in that slot"
     if free == 0:
         soonest = min((-(-e // 60) * 60 for n in c.usable_nodes for _s, e, _b in n.busy(now)[:1]), default=None)
-        return f"{c.name}: no node is free in that slot" + (f" (the first one frees up {fmt_when(soonest, now)})" if soonest else "")
+        return f"{c.name}: no node is free {where}" + (f" (the first one frees up {fmt_when(soonest, now)})" if soonest else "")
     if free < k:
-        return f"{c.name}: only {free} node{'s' if free > 1 else ''} free in that slot, {k} asked"
+        return f"{c.name}: only {free} node{'s' if free > 1 else ''} free {where}, {k} asked"
     return f"{c.name}: no window of at least {fmt_dur(avail.MIN_DURATION)} for {k} node{'s' if k > 1 else ''} within the rules"
+
+
+def _span(a: int, b: int, now: int, word: str = "to") -> str:
+    """now to 18:55, Mon 09:00 to 15:24, Sun 19:13 to Mon 08:55."""
+    begin = "now" if a <= now + 120 else fmt_when(a, now)
+    same_day = cal.to_dt(a).date() == cal.to_dt(b).date()
+    return f"{begin} {word} {fmt_ts(b)[-5:] if same_day else fmt_when(b, now)}"
+
+
+def _free_elsewhere(snap: Snapshot, cfg: Config, c: Cluster, k: int, now: int, avoid: list[str]) -> str:
+    """When k nodes can be had on a cluster, slot by slot, to follow a
+    refusal: what the rules and the other reservations leave to k nodes, which
+    is often less than the board's figure for one node."""
+    found = []
+    for slot in avail.slots(now):
+        offer = avail.reserve_offer(snap, c, slot, cfg.margin, now, avoid=avoid)
+        if offer.blocked or offer.count < 1:
+            continue
+        w = avail.window_for(snap, offer, k, cfg.margin, now=now)
+        if w is not None and (w.start, w.end) not in [(x.start, x.end) for x in found]:
+            found.append(w)
+        if len(found) == 3:
+            break
+    if not found:
+        return ""
+    spans = " · ".join(f"{_span(w.start, w.end, now)} ({fmt_dur(w.duration)})" for w in found)
+    return f"{k} node{'s' if k > 1 else ''} can be had {spans}"
 
 
 def _why_shorter(snap: Snapshot, c: Cluster, w: Window, asked_end: int, k: int, now: int) -> str:
@@ -186,7 +230,9 @@ def _reserve(snap: Snapshot, cfg: Config, c: Cluster, want: Want, when: When, no
     else:
         candidates = all_slots  # as early as possible
     last_problem = ""
+    nothing_free = False  # the last refusal was for lack of free nodes at the times asked
     for slot in candidates:
+        nothing_free = False
         offer = avail.reserve_offer(snap, c, slot, cfg.margin, now, avoid=avoid)
         if want.hosts:
             unknown = [h for h in want.hosts if h not in {n.name for n in c.nodes}]
@@ -196,13 +242,13 @@ def _reserve(snap: Snapshot, cfg: Config, c: Cluster, want: Want, when: When, no
         # "as many as possible": every node that is free for the whole of the best window
         k = want.count if want.count is not None else offer.count
         if k < 1:
-            last_problem = _why_no_window(offer, 1, now)
+            last_problem, nothing_free = _why_no_window(offer, 1, now, when), True
             continue
         until = when.until
         w = avail.window_for(snap, offer, k, cfg.margin, prefer="short" if when.short else None, until=until,
                              not_before=when.start or 0, duration=when.duration, now=now)  # fmt: skip
         if w is None:
-            last_problem = _why_no_window(offer, k, now)
+            last_problem, nothing_free = _why_no_window(offer, k, now, when), True
             continue
         if when.start is not None and w.start > when.start + 120:
             last_problem = f"{c.name}: not free at {fmt_ts(when.start)} (the first possibility is {fmt_ts(w.start)})"
@@ -265,6 +311,10 @@ def _reserve(snap: Snapshot, cfg: Config, c: Cluster, want: Want, when: When, no
             for day, seconds in w.verdict.daytime.items():
                 quota.add(day, seconds * k * c.cores_per_node)
         return
+    if nothing_free and len(candidates) == 1 and not want.hosts:  # a time was named: say when the nodes can be had
+        hint = _free_elsewhere(snap, cfg, c, want.count or 1, now, avoid)
+        if hint:
+            last_problem += f". {hint}"
     plan.problems.append(last_problem or f"{c.name}: nothing bookable")
 
 
