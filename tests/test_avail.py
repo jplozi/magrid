@@ -334,6 +334,24 @@ class Queue(unittest.TestCase):
         none = my_job("nancy", resv("me", 0, 0, queue="p3", kind="B", state="waiting"), [], {"grdix": 0})
         self.assertIs(avail.placed_pending(snapshot(now, [c], jobs=[soft, none]), c, now), c.nodes)
 
+    def test_a_cluster_that_is_down_is_not_closed_to_the_user(self):
+        # 2026-11-29: grosminet, its one node suspected, read "your group has no access to this cluster"
+        now = T(MON, 13)
+        c = cluster("grosminet", 1, **self.ABACA)
+        c.nodes[0].hard = "suspected"
+        o = offer(snapshot(now, [c]), "grosminet", "now")
+        self.assertEqual((o.mode, o.queue, o.walltime, o.est), ("queue", "p3", 24 * H, []))
+        self.assertEqual((o.blocked, o.bookable), ("grosminet-1 is suspected", False))
+        several = cluster("grdix", 3, dead=(1, 2), **self.ABACA)
+        several.nodes[2].hard = "suspected"
+        self.assertEqual(offer(snapshot(now, [several]), "grdix", "now").blocked, "all 3 nodes are down (dead, suspected)")
+        several.nodes[2].hard = "alive"  # one node up is enough: the cluster is offered as before
+        o = offer(snapshot(now, [several]), "grdix", "now")
+        self.assertEqual((o.blocked, [n.name for _, n in o.est]), ("", ["grdix-3"]))
+        closed = cluster("gros", 2, site="nancy", queues=("abaca", "admin", "production"), access="none")
+        o = offer(snapshot(now, [closed]), "gros", "now")
+        self.assertEqual((o.mode, o.blocked), ("none", "your group has no access to this cluster"))
+
     def test_besteffort_only_cluster(self):
         now = T(MON, 13, 10)
         holder = resv("bob", T(MON, 9), T(MON, 18), queue="p1", kind="B", now=now)

@@ -466,14 +466,22 @@ def queue_offer(snap: Snapshot, cluster: Cluster, slot: Slot, besteffort_walltim
     offer = Offer(cluster, slot, "queue", now)
     lvl = snap.level or policy.level("bronze")
     cnodes = placed_pending(snap, cluster, now)  # with the user's own queued jobs that OAR has not placed yet
+    down = ""
+    if cnodes and not any(n.usable for n in cnodes):
+        # a cluster that is down is not a cluster closed to the user: the access is read from its nodes all the same
+        # (2026-11-29: grosminet, its one node suspected, read "your group has no access to this cluster")
+        states = sorted({n.hard for n in cnodes})
+        down = f"all {len(cnodes)} nodes are down ({', '.join(states)})"
+        if len(cnodes) == 1:
+            down = f"{cnodes[0].name} is {states[0]}"
     if cluster.kind == "abaca" and not besteffort:
-        labels = {n.access for n in cnodes if n.usable}
+        labels = {n.access for n in cnodes if n.usable or down}
         usable = [q for q in ("p1", "p2", "p3", "p4") if q in labels]
         if usable:
             offer.queue = usable[0]
-            nodes = [n for n in cnodes if n.usable and n.access == offer.queue]
-            offer.walltime = max(policy.abaca_limit(offer.queue, n.max_walltime) for n in nodes)
-            nodes = [n for n in nodes if policy.abaca_limit(offer.queue, n.max_walltime) >= offer.walltime]
+            mine = [n for n in cnodes if n.access == offer.queue]
+            offer.walltime = max(policy.abaca_limit(offer.queue, n.max_walltime) for n in mine if n.usable or down)
+            nodes = [n for n in mine if n.usable and policy.abaca_limit(offer.queue, n.max_walltime) >= offer.walltime]
         elif "besteffort" in labels:
             besteffort = True
         else:
@@ -485,6 +493,8 @@ def queue_offer(snap: Snapshot, cluster: Cluster, slot: Slot, besteffort_walltim
             offer.blocked = f"best-effort jobs are not open to your level ({lvl.name})"
         offer.walltime = min(besteffort_walltime, policy.BESTEFFORT_MAX_WALLTIME)
         nodes = [n for n in cnodes if n.usable and n.access != "none"]
+    if down and not offer.blocked:
+        offer.blocked = down
     avoided = [n for n in nodes if n.name in avoid]
     nodes = [n for n in nodes if n.name not in avoid]
     offer.est = estimates(nodes, now, offer.walltime, offer.queue)
