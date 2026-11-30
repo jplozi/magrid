@@ -364,14 +364,11 @@ def cmd_jobs(app: App, args) -> int:
         r = j.resv
         if not (r.running and r.queue == "default" and not r.besteffort and j.clusters) or r.job_id in flagged:
             continue
-        cname, cores = next(iter(j.clusters.items()))
-        opts = policy.extension_options(snap.now, r.submitted, r.start, r.end, cores=cores, quota=snap.quota(cname),
-                                        margin=app.cfg.margin, history=tuple(j.extensions))  # fmt: skip
-        best = opts[-1]
-        if best.end > r.end + 60:
-            hints.append(f"job {r.job_id} can be extended until {fmt_when(best.end, snap.now)} (magrid extend {r.job_id})")
-        elif best.hint:
-            hints.append(f"job {r.job_id} cannot be extended now: {best.hint}")
+        end, why = plan.extension_reach(snap, j, app.cfg.margin)
+        if end is not None:
+            hints.append(f"job {r.job_id} can be extended until {fmt_when(end, snap.now)} (magrid extend {r.job_id})")
+        elif why:
+            hints.append(f"job {r.job_id} cannot be extended now: {why}")
     if hints:
         lines.append(Line())
         for h in hints:
@@ -686,13 +683,12 @@ def cmd_extend(app: App, args) -> int:
         quota = snap.quota(cname)
         hist = tuple(j.extensions)
         opts = policy.extension_options(now, r.submitted, r.start, r.end, cores=cores, quota=quota, margin=app.cfg.margin, history=hist)
-        node = snap.node(j.nodes[0]) if j.nodes else None
         free_until = taken_from = None  # the last second OAR allows (its gap included), and when the next job starts
-        if node is not None:  # what comes next on the node
-            nxt = [b for b in node.busy(now, skip_job=r.job_id) if b[0] + node.gap >= r.end - 60]
-            if nxt:
-                first = min(nxt, key=lambda b: b[0])
-                free_until, taken_from = first[0], first[2].start
+        taken_by = ""
+        nxt = plan.next_on_nodes(snap, j)  # what comes next on the job's nodes
+        if nxt is not None:
+            free_until, taken_from = nxt[0], nxt[1].start
+            taken_by = f"your job {nxt[1].job_id}" if nxt[1].user == snap.me else nxt[1].user
         lines.append(Line())
         lines.append(line(" What the rules allow right now:", HEAD))
         for o in opts:
@@ -705,14 +701,15 @@ def cmd_extend(app: App, args) -> int:
             if o.hint:
                 lines.append(line(f"     · {o.hint}", DIM))
         if free_until is not None:
-            lines.append(line(f"   The node is taken by someone else from {fmt_ts(taken_from)}.", WARN))
+            lines.append(line(f"   The node is taken by {taken_by} from {fmt_ts(taken_from)}.", WARN))
         try:
             if args.until:
                 new_end = parse_time(args.until, now)
             elif args.amount:
                 new_end = r.end + parse_duration(args.amount.lstrip("+"))
-            elif args.max:
-                new_end = opts[-1].end
+            elif args.max:  # the furthest end the rules allow and the nodes are free for, the rules' own maximum failing that
+                reach, _ = plan.extension_reach(snap, j, app.cfg.margin)
+                new_end = reach if reach is not None else opts[-1].end
             else:
                 app.out(lines + [Line(), line(f" magrid extend {r.job_id} --max   or   +2h   or   --until 18:00", DIM)])
                 return 0

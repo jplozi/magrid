@@ -137,6 +137,48 @@ class Reservations(unittest.TestCase):
         self.assertEqual([it.request.types for it in pl.items], [["deploy"], ["deploy", "exotic"]])
 
 
+class ExtensionReach(unittest.TestCase):
+    """How far a running job can be extended: the rules, and what follows on its node."""
+
+    QUOTA_USED = {"yeti": {MON: (7 * H + 59 * 60) * 64}}  # the day's eight node-hours, taken by this very job
+
+    def snap(self, now, end, follower="me", used=None, extensions=()):
+        mine = resv("me", T(MON, 9, 3), end, now=now, job_id=101, submitted=T(MON, 8))
+        busy = [mine]
+        jobs = [my_job("grenoble", mine, ["yeti-2"], {"yeti": 64})]
+        jobs[0].extensions = list(extensions)
+        if follower:
+            nxt = resv(follower, T(MON, 19), T(TUE, 8, 55), state="waiting", job_id=102, submitted=T(MON, 8))
+            busy.append(nxt)
+            if follower == "me":
+                jobs.append(my_job("grenoble", nxt, ["yeti-2"], {"yeti": 64}))
+        s = platform(now, yeti={"busy": {2: busy}}, jobs=jobs, used=self.QUOTA_USED if used is None else used)
+        return s, jobs[0]
+
+    def test_the_hour_that_is_not_counted_fits_before_the_next_job(self):
+        s, job = self.snap(T(MON, 16, 55), T(MON, 17, 2))
+        self.assertEqual(plan.next_on_nodes(s, job)[1].job_id, 102)
+        self.assertEqual(plan.extension_reach(s, job, 300), (T(MON, 18, 2), ""))
+
+    def test_no_further_than_the_job_that_follows(self):
+        # 2026-11-30: a yeti job extended at 17:00 by its uncounted hour was then said to be extendable until the
+        # next morning, with the user's own reservation on the node at 19:00 and the day's quota used up
+        s, job = self.snap(T(MON, 17, 3), T(MON, 18, 2), extensions=[(T(MON, 17, 0, 5), H)])
+        end, why = plan.extension_reach(s, job, 300)
+        self.assertIsNone(end)
+        self.assertTrue(why.startswith("its node is taken from 19:00 by your job 102, and before that: "), why)
+        s, job = self.snap(T(MON, 17, 3), T(MON, 18, 2), follower="bob", extensions=[(T(MON, 17, 0, 5), H)])
+        self.assertTrue(plan.extension_reach(s, job, 300)[1].startswith("its node is taken from 19:00 by bob"))
+        # with quota left, the stretch up to the next job can be had
+        s, job = self.snap(T(MON, 17, 3), T(MON, 18, 2), used={"yeti": {MON: 2 * H * 64}})
+        self.assertEqual(plan.extension_reach(s, job, 300), (T(MON, 18, 58), ""))
+
+    def test_through_the_night_when_nothing_follows(self):
+        s, job = self.snap(T(MON, 17, 3), T(MON, 18, 2), follower="", extensions=[(T(MON, 17, 0, 5), H)])
+        self.assertIsNone(plan.next_on_nodes(s, job))
+        self.assertEqual(plan.extension_reach(s, job, 300), (T(TUE, 8, 55), ""))
+
+
 class Refusals(unittest.TestCase):
     """A request that cannot be met says why at the times asked, and when the nodes can be had."""
 

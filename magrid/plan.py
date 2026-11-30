@@ -446,6 +446,54 @@ def slot_still_there(item: Planned, snap: Snapshot, cfg: Config, now: int) -> Op
             f"start {fmt_when(short, now)}, no sooner than one of {fmt_dur(offer.walltime)}")  # fmt: skip
 
 
+def next_on_nodes(snap: Snapshot, job) -> Optional[tuple[int, "avail.Resv"]]:
+    """What comes next on the nodes a running job holds: the last second OAR
+    leaves before it (its gap kept) and the job that follows, the user's own
+    next reservation included. None when nothing follows."""
+    r = job.resv
+    found = None
+    for name in job.nodes:
+        node = snap.node(name)
+        if node is None:
+            continue
+        for b in node.busy(snap.now, skip_job=r.job_id):
+            if b[0] + node.gap >= r.end - 60 and (found is None or b[0] < found[0]):
+                found = (b[0], b[2])
+    return found
+
+
+def extension_reach(snap: Snapshot, job, margin: int) -> tuple[Optional[int], str]:
+    """How far a running default-queue job can be extended right now: the
+    latest end that the rules allow and that its nodes are free for, or None
+    with the reason. The rules alone say too much: what follows on a node stops
+    the job there, and a stretch that no longer runs through 19:00 counts in
+    the day's quota like any daytime (2026-11-30: a yeti job was said to be
+    extendable until the next morning, with the user's own reservation on the
+    node at 19:00 and the day's quota used up)."""
+    r = job.resv
+    now = snap.now
+    cname, cores = next(iter(job.clusters.items()))
+    quota = snap.quota(cname)
+    hist = tuple(job.extensions)
+    opts = policy.extension_options(now, r.submitted, r.start, r.end, cores=cores, quota=quota, margin=margin, history=hist)
+    best = opts[-1]
+    nxt = next_on_nodes(snap, job)
+    if nxt is None or best.end <= nxt[0]:
+        return (best.end, "") if best.end > r.end + 60 else (None, best.hint)
+    cap = nxt[0] - nxt[0] % 60  # a whole minute, OAR's gap before the next job kept
+    ends = [o.end for o in opts if r.end + 60 < o.end <= cap]
+    v = policy.judge_extension(now, r.submitted, r.start, r.end, cap, cores=cores, quota=quota, cluster=cname, history=hist)
+    if cap > r.end + 60 and v.ok:
+        ends.append(cap)
+    if ends:
+        return max(ends), ""
+    whose = f"your job {nxt[1].job_id}" if nxt[1].user == snap.me else nxt[1].user
+    why = f"its node is taken from {fmt_when(nxt[1].start, now)} by {whose}"
+    if cap > r.end + 60 and v.problems:
+        why += f", and before that: {v.problems[0].text}"
+    return None, why
+
+
 def finalize(item: Planned, snap: Snapshot, now: int, cfg: Optional[Config] = None) -> Optional[str]:
     """Just before submitting: set the start of a "now" reservation from the
     current clock and check the request once more against the rules as they

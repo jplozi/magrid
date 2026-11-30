@@ -582,14 +582,11 @@ class Board:
         j = snap.jobs[self.job_row]
         r = j.resv
         if r.running and r.queue == "default" and not r.besteffort and j.clusters:
-            cname, cores = next(iter(j.clusters.items()))
-            opts = policy.extension_options(snap.now, r.submitted, r.start, r.end, cores=cores, quota=snap.quota(cname),
-                                            margin=self.app.cfg.margin, history=tuple(j.extensions))  # fmt: skip
-            best = opts[-1]
-            if best.end > r.end + 60:
-                text = f"can be extended until {fmt_when(best.end, snap.now)} (+{fmt_dur(best.end - r.end)})"
+            end, why = plan.extension_reach(snap, j, self.app.cfg.margin)
+            if end is not None:
+                text = f"can be extended until {fmt_when(end, snap.now)} (+{fmt_dur(end - r.end)})"
             else:
-                text = "cannot be extended now" + (f": {best.hint}" if best.hint else "")
+                text = "cannot be extended now" + (f": {why}" if why else "")
             for chunk in wrap(f"job {r.job_id}: {text}", self.width - 6):
                 self.screen.put(y, line("   " + chunk, DIM))
                 y += 1
@@ -722,18 +719,14 @@ class Board:
             cname, cores = next(iter(j.clusters.items()))
             quota = snap.quota(cname)
             hist = tuple(j.extensions)
-            opts = policy.extension_options(snap.now, r.submitted, r.start, r.end, cores=cores, quota=quota,
-                                            margin=app.cfg.margin, history=hist)  # fmt: skip
-            new_end = opts[-1].end
-            node = snap.node(j.nodes[0]) if j.nodes else None
-            if node is not None:
-                nxt = [b for b in node.busy(snap.now, skip_job=r.job_id) if b[0] + node.gap >= r.end - 60]
-                first = min(nxt, key=lambda b: b[0]) if nxt else None
-                if first is not None and first[0] < new_end:
-                    new_end = first[0] - first[0] % 60  # a whole minute, OAR's gap before the next job is inside first[0]
-                    print(f" The node is taken from {fmt_ts(first[2].start)}: extending until {fmt_ts(new_end)}.")
-            if new_end <= r.end + 60:
-                print(" Nothing to extend right now." + (f" {opts[-1].hint}" if opts[-1].hint else ""))
+            # the furthest end that the rules allow and that the nodes are free for
+            new_end, why = plan.extension_reach(snap, j, app.cfg.margin)
+            nxt = plan.next_on_nodes(snap, j)
+            if nxt is not None:
+                whose = f"your job {nxt[1].job_id}" if nxt[1].user == snap.me else nxt[1].user
+                print(f" The node is taken by {whose} from {fmt_ts(nxt[1].start)}.")
+            if new_end is None:
+                print(" Nothing to extend right now." + (f" {why[0].upper()}{why[1:]}." if why else ""))
                 return
             v = policy.judge_extension(snap.now, r.submitted, r.start, r.end, new_end, cores=cores, quota=quota,
                                        cluster=cname, history=hist)  # fmt: skip
