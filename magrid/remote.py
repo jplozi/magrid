@@ -93,6 +93,49 @@ def gateway_check(settings: dict[str, str], host: str) -> tuple[Optional[bool], 
             f"refused by access.grid5000.fr from 2026-10-29. Use  ssh g5k -W \"$(basename %h .g5k):%p\"  (now: {cmd})")
 
 
+def ssh_failure(host: str, stderr: str) -> str:
+    """Why ssh could not reach a host, with what to do about it. Two cases are
+    told apart from ssh's own last line: a host whose key ssh never recorded
+    (it cannot ask to accept one when it runs in the background) and a host
+    whose key is not the one recorded."""
+    text = stderr.strip()
+    if "REMOTE HOST IDENTIFICATION HAS CHANGED" in text:
+        return (f"cannot reach {host}: its host key is not the one ssh recorded for it. Check with the Grid'5000 staff "
+                f"before going further. If the key was changed on purpose, forget the old one with:  ssh-keygen -R {host}")  # fmt: skip
+    if "Host key verification failed" in text:
+        return (f"cannot reach {host}: ssh has no host key recorded for it, and cannot ask you to accept one when it "
+                f"runs in the background. Connect once by hand and accept the key:  ssh {host} true")  # fmt: skip
+    return f"cannot reach {host}: {text.splitlines()[-1] if text else 'ssh failed'}"
+
+
+def unknown_hosts(hosts: list[str]) -> list[str]:
+    """Those of the hosts for which ssh would have to ask before connecting:
+    no key is recorded for them, and the configuration does not accept new
+    keys by itself. Read locally (ssh -G, ssh-keygen -F): nothing is connected."""
+    missing = []
+    for host in hosts:
+        settings = ssh_settings(host)
+        if not settings or settings.get("stricthostkeychecking", "ask") not in ("ask", "yes", "true"):
+            continue
+        name = settings.get("hostkeyalias") or settings.get("hostname") or host
+        files = (settings.get("userknownhostsfile", "") + " " + settings.get("globalknownhostsfile", "")).split()
+        known = False
+        for f in files:
+            path = os.path.expanduser(f)
+            if not os.path.exists(path):
+                continue
+            try:
+                p = subprocess.run(["ssh-keygen", "-F", name, "-f", path], capture_output=True, text=True, timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                return []  # cannot tell: say nothing
+            if any(ln and not ln.startswith("#") for ln in p.stdout.splitlines()):
+                known = True
+                break
+        if not known:
+            missing.append(host)
+    return missing
+
+
 class Remote:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -131,7 +174,7 @@ class Remote:
         except FileNotFoundError:
             raise RemoteError("ssh is not installed") from None
         if p.returncode == 255 and site != self.here:
-            raise RemoteError(f"cannot reach {self.host(site)}: {p.stderr.strip().splitlines()[-1] if p.stderr.strip() else 'ssh failed'}")
+            raise RemoteError(ssh_failure(self.host(site), p.stderr))
         return Result(p.returncode, p.stdout, p.stderr)
 
     def stream(self, site: str, script: str, on_line: Callable[[str], None], timeout: int = 150) -> Result:
@@ -171,7 +214,7 @@ class Remote:
         if expired.is_set():
             raise RemoteError(f"{self.host(site)}: no complete answer after {timeout} s")
         if p.returncode == 255 and site != self.here:
-            raise RemoteError(f"cannot reach {self.host(site)}: {err.strip().splitlines()[-1] if err.strip() else 'ssh failed'}")
+            raise RemoteError(ssh_failure(self.host(site), err))
         return Result(p.returncode, "".join(out), err)
 
     def command(self, site: str, argv: list[str], timeout: int = 90) -> Result:

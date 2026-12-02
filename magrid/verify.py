@@ -9,7 +9,8 @@ from dataclasses import dataclass, field
 from . import checker, policy, verified
 from .model import MyJob, Resv, Snapshot
 from .oar import Outcome
-from .remote import FETCH_EPILOGUE, FETCH_PRELUDE, RemoteError, gateway_check, shares_connections, ssh_settings, unpack
+from .remote import (FETCH_EPILOGUE, FETCH_PRELUDE, RemoteError, gateway_check, shares_connections, ssh_settings,
+                     unknown_hosts, unpack)  # fmt: skip
 from .term import BAD, BADB, DIM, HEAD, MINE, OK, OKB, WARN, WARNB, Line, St, line, wrap, SKY
 from .timefmt import fmt_dur, fmt_range, fmt_ts
 
@@ -165,6 +166,14 @@ def doctor(app) -> int:
         return 1
     gw = _gateway(app.cfg, ref, app.remote)
     say(True, f"frontend reached: {app.remote.host(gw)}", f"{len(ref.sites)} sites, {len(ref.clusters)} clusters")
+    if app.remote.here is None:
+        # everything is read through one frontend, but a job is submitted on its own site's frontend
+        strangers = unknown_hosts([app.remote.host(s) for s in ref.sites])
+        if strangers:
+            say(None, f"ssh: no host key recorded for {', '.join(strangers)}",
+                f"a booking there fails until you connect once by hand and accept the key:  ssh {strangers[0]} true")  # fmt: skip
+        else:
+            say(True, "ssh: the host key of every site's frontend is recorded")
     lvl = policy.level(ref.level)
     say(bool(ref.level), f"you are {ref.me} ({ref.full_name}), group {ref.gga}, level {ref.level or 'unknown'}",
         f"{lvl.max_reservations} advance reservations per site" + ("" if lvl.max_delay is None else f", at most {lvl.max_delay // 3600} h ahead"))  # fmt: skip

@@ -69,3 +69,55 @@ class Gateway(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HostKeys(unittest.TestCase):
+    """A frontend ssh has never connected to: said in words, and seen beforehand."""
+
+    def test_a_refusal_says_what_to_do(self):
+        # 2026-12-02: a booking at toulouse failed on "Host key verification failed." with no word of why.
+        # Readings go through one frontend, a job is submitted on its own site's
+        text = remote.ssh_failure("toulouse.g5k", "Host key verification failed.\n")
+        self.assertIn("ssh has no host key recorded for it", text)
+        self.assertTrue(text.endswith("ssh toulouse.g5k true"), text)
+        changed = "@@@@@@\n@  WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!  @\n@@@@@@\nHost key verification failed.\n"
+        text = remote.ssh_failure("lyon.g5k", changed)
+        self.assertIn("is not the one ssh recorded", text)
+        self.assertTrue(text.endswith("ssh-keygen -R lyon.g5k"), text)
+        other = remote.ssh_failure("lyon.g5k", "x\nConnection timed out\n")
+        self.assertEqual(other, "cannot reach lyon.g5k: Connection timed out")
+        self.assertEqual(remote.ssh_failure("lyon.g5k", ""), "cannot reach lyon.g5k: ssh failed")
+
+    def test_the_error_reaches_the_user(self):
+        failed = mock.Mock(returncode=255, stdout="", stderr="Host key verification failed.\n")
+        with mock.patch.object(remote, "local_site", return_value=None), \
+                mock.patch.object(remote, "ssh_settings", return_value=SHARED), \
+                mock.patch.object(remote.subprocess, "run", return_value=failed):
+            with self.assertRaises(remote.RemoteError) as raised:
+                remote.Remote(Config()).command("toulouse", ["oarsub", "-l", "host=1"])
+        self.assertIn("Connect once by hand and accept the key:  ssh toulouse.g5k true", str(raised.exception))
+
+    def test_frontends_never_connected_to_are_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            known = os.path.join(tmp, "known_hosts")
+            open(known, "w").close()
+            asked = []
+
+            def settings(host):
+                return {"hostname": host, "stricthostkeychecking": "ask", "userknownhostsfile": f"{known} {tmp}/absent"}
+
+            def keygen(argv, **kw):
+                asked.append(argv)
+                found = "# Host nancy.g5k found: line 3\n|1|abc= ssh-ed25519 AAAA\n" if argv[2] == "nancy.g5k" else ""
+                return mock.Mock(returncode=0 if found else 1, stdout=found, stderr="")
+
+            run = mock.patch.object(remote.subprocess, "run", side_effect=keygen)
+            with mock.patch.object(remote, "ssh_settings", side_effect=settings), run:
+                self.assertEqual(remote.unknown_hosts(["nancy.g5k", "toulouse.g5k"]), ["toulouse.g5k"])
+            self.assertEqual(asked[0], ["ssh-keygen", "-F", "nancy.g5k", "-f", known])  # only the files that exist
+            self.assertEqual(len(asked), 2)
+            # a configuration that accepts new keys by itself never has to ask
+            lenient = {"hostname": "toulouse.g5k", "stricthostkeychecking": "accept-new", "userknownhostsfile": known}
+            run = mock.patch.object(remote.subprocess, "run", side_effect=keygen)
+            with mock.patch.object(remote, "ssh_settings", return_value=lenient), run:
+                self.assertEqual(remote.unknown_hosts(["toulouse.g5k"]), [])
