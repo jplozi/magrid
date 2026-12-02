@@ -230,21 +230,27 @@ done
     for s in sites:
         if s in unread:
             say(None, f"could not read the admission rules of {s}")
-    moved, measured, no_data = [], 0, []
+    moved, measured, no_data, unsure = [], 0, [], []
     for s in ref.sites:
-        g = (files.get(f"gap_{s}") or b"").decode().strip()
-        if not g.isdigit():
+        what, seen = verified.read_gap((files.get(f"gap_{s}") or b"").decode(), verified.oar_security_time(s))
+        if what == "none":
             no_data.append(s)
-            continue
-        measured += 1
-        seen = round(int(g) / 60) * 60  # predictions of queued jobs sit 0 or 1 s before the second OAR counts
-        if seen != verified.oar_security_time(s):
+        elif what == "same":
+            measured += 1
+        elif what == "changed":
             moved.append(f"{s}: {seen} s (magrid keeps {verified.oar_security_time(s)})")
+        else:  # the closest pair of jobs is further apart than the record: an upper bound, not a measure
+            unsure.append(f"{s} (closest jobs {seen} s apart)")
     if moved:
         say(False, "OAR's gap between jobs CHANGED at " + ", ".join(moved), "update verified.OAR_SECURITY_TIME")
     else:
+        notes = []
+        if no_data:
+            notes.append(f"no waiting job to measure at {', '.join(no_data)}")
+        if unsure:
+            notes.append(f"no jobs back to back at {', '.join(unsure)}")
         say(True, f"OAR's gap between jobs: as verified on {measured} sites",
-            f"no waiting job to measure at {', '.join(no_data)}: {verified.OAR_SECURITY_DEFAULT} s assumed" if no_data else "")  # fmt: skip
+            (" · ".join(notes) + ": the recorded value is kept") if notes else "")  # fmt: skip
     try:
         with urllib.request.urlopen(verified.WIKI_URL, timeout=15) as r:
             page = r.read().decode(errors="replace")
