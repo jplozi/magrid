@@ -93,12 +93,19 @@ def gateway_check(settings: dict[str, str], host: str) -> tuple[Optional[bool], 
             f"refused by access.grid5000.fr from 2026-10-29. Use  ssh g5k -W \"$(basename %h .g5k):%p\"  (now: {cmd})")
 
 
-def ssh_failure(host: str, stderr: str) -> str:
-    """Why ssh could not reach a host, with what to do about it. Two cases are
-    told apart from ssh's own last line: a host whose key ssh never recorded
-    (it cannot ask to accept one when it runs in the background) and a host
-    whose key is not the one recorded."""
+def ssh_failure(host: str, stderr: str, pattern: str = "") -> str:
+    """Why ssh could not reach a host, with what to do about it. Three cases
+    are told apart from ssh's own last line: a host whose key ssh never
+    recorded (it cannot ask to accept one when it runs in the background), a
+    host whose key is not the one recorded, and a name ssh does not know,
+    which is what a user gets before the alias of the configuration (pattern)
+    is defined in ~/.ssh/config."""
     text = stderr.strip()
+    if "Could not resolve hostname" in text:
+        how = f" as {pattern}" if pattern else ""
+        return (f"cannot reach {host}: ssh does not know that name. magrid reaches the frontend of a site{how}, a name "
+                f"that ~/.ssh/config has to define (README, Reaching the frontends). The setting ssh of magrid's "
+                f"configuration gives another pattern")  # fmt: skip
     if "REMOTE HOST IDENTIFICATION HAS CHANGED" in text:
         return (f"cannot reach {host}: its host key is not the one ssh recorded for it. Check with the Grid'5000 staff "
                 f"before going further. If the key was changed on purpose, forget the old one with:  ssh-keygen -R {host}")  # fmt: skip
@@ -174,7 +181,7 @@ class Remote:
         except FileNotFoundError:
             raise RemoteError("ssh is not installed") from None
         if p.returncode == 255 and site != self.here:
-            raise RemoteError(ssh_failure(self.host(site), p.stderr))
+            raise RemoteError(ssh_failure(self.host(site), p.stderr, self.cfg.ssh))
         return Result(p.returncode, p.stdout, p.stderr)
 
     def stream(self, site: str, script: str, on_line: Callable[[str], None], timeout: int = 150) -> Result:
@@ -214,7 +221,7 @@ class Remote:
         if expired.is_set():
             raise RemoteError(f"{self.host(site)}: no complete answer after {timeout} s")
         if p.returncode == 255 and site != self.here:
-            raise RemoteError(ssh_failure(self.host(site), err))
+            raise RemoteError(ssh_failure(self.host(site), err, self.cfg.ssh))
         return Result(p.returncode, "".join(out), err)
 
     def command(self, site: str, argv: list[str], timeout: int = 90) -> Result:

@@ -88,6 +88,13 @@ class HostKeys(unittest.TestCase):
         self.assertEqual(other, "cannot reach lyon.g5k: Connection timed out")
         self.assertEqual(remote.ssh_failure("lyon.g5k", ""), "cannot reach lyon.g5k: ssh failed")
 
+    def test_a_name_ssh_does_not_know(self):
+        # what a new user gets before the alias is in ~/.ssh/config: ssh's own words do not say it is one
+        unknown = "ssh: Could not resolve hostname grenoble.g5k: Name or service not known\n"
+        text = remote.ssh_failure("grenoble.g5k", unknown, "{site}.g5k")
+        self.assertIn("ssh does not know that name", text)
+        self.assertIn("as {site}.g5k, a name that ~/.ssh/config has to define (README, Reaching the frontends)", text)
+
     def test_the_error_reaches_the_user(self):
         failed = mock.Mock(returncode=255, stdout="", stderr="Host key verification failed.\n")
         with mock.patch.object(remote, "local_site", return_value=None), \
